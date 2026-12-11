@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#20563e">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <title>Paper Vault</title>
+  <style>
+    * { box-sizing: border-box }
+    body {
+      margin: 0;
+      background: #f5f7f2;
+      color: #172c22;
+      font: 16px/1.45 system-ui, sans-serif;
+    }
+    header { background: white; border-bottom: 1px solid #dbe4da }
+    header div, main { width: min(900px, calc(100% - 32px)); margin: auto }
+    header div { padding: 15px 0; font-weight: 800 }
+    main { padding: 32px 0 }
+    h1 { margin: 0; font: 500 clamp(2.6rem, 9vw, 4.5rem)/1 Georgia, serif }
+    h2 { font-size: 1.1rem }
+    .muted, small { color: #4d6255 }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 }
+    button, input { font: inherit }
+    button {
+      cursor: pointer;
+      padding: 9px 12px;
+      border: 1px solid #cddace;
+      border-radius: 8px;
+      background: white;
+      color: #172c22;
+    }
+    .primary { background: #20563e; border-color: #20563e; color: white }
+    input[type=search] {
+      width: 100%;
+      padding: 12px 14px;
+      border: 1px solid #cddace;
+      border-radius: 9px;
+      background: white;
+    }
+    ul { list-style: none; padding: 0 }
+    li {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 12px;
+      background: white;
+      border: 1px solid #dbe4da;
+      border-radius: 8px;
+      margin: 8px 0;
+    }
+    li strong { overflow-wrap: anywhere }
+    li small { display: block }
+    li .actions { margin: 0 }
+    details { margin-top: 24px }
+    summary { cursor: pointer }
+  </style>
+</head>
+<body>
+<header><div>Paper Vault</div></header>
+<main>
+  <h1>My documents</h1>
+  <p class="muted">Search your PDFs, scans and notes.</p>
+
+  <div class="actions">
+    <button id="add" class="primary">Add files</button>
+    <button id="scan">Scan with camera</button>
+  </div>
+  <input id="files" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.txt" multiple hidden>
+  <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+
+  <input id="search" type="search" aria-label="Search documents"
+         placeholder="Search filenames or document text">
+  <p id="status" role="status"></p>
+  <h2 id="count">Library</h2>
+  <ul id="library" aria-labelledby="count"></ul>
+
+  <details>
+    <summary>Backup &amp; transfer</summary>
+    <p class="muted">Export a backup before clearing Chrome site data.
+      Import the backup on your other device to copy your files.</p>
+    <div class="actions">
+      <button id="export">Export backup</button>
+      <button id="restore">Import backup</button>
+    </div>
+    <input id="backup" type="file" accept=".papervault" hidden>
+  </details>
+</main>
+
+<script type="module">
+  const $ = id => document.getElementById(id);
+  const types = {
+    pdf: "application/pdf", jpg: "image/jpeg", jpeg: "image/jpeg",
+    png: "image/png", webp: "image/webp", txt: "text/plain"
+  };
+  const mimeFor = name => types[name.split(".").pop().toLowerCase()];
+  const maxFileSize = 25 * 1024 * 1024;
+  const maxIndexSize = 500_000;
+  const busy = new Set();
+  let documents = [];
+  let indexing = Promise.resolve();
+  let pdfLibrary;
+  let ocrWorker;
+
+  const db = new Promise((resolve, reject) => {
+    const request = indexedDB.open("paper-vault", 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("documents", { keyPath: "id" });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+
+  async function transact(mode, action) {
+    const connection = await db;
+    return new Promise((resolve, reject) => {
+      const transaction = connection.transaction("documents", mode);
+      const request = action(transaction.objectStore("documents"));
+      transaction.oncomplete = () => resolve(request?.result);
+      transaction.onabort = () => reject(transaction.error || new Error("Storage operation failed."));
+    });
+  }
+
+  function report(error) {
+    $("status").textContent = error?.message || String(error);
+  }
+
+  function download(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  function button(label, action) {
+    const element = document.createElement("button");
+    element.textContent = label;
+    element.onclick = () => Promise.resolve().then(action).catch(report);
+    return element;
+  }
+
+  function render() {
+    const words = $("search").value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const matches = documents.filter(doc => {
+      const searchable = `${doc.name}\n${doc.text}`.toLowerCase();
+      return words.every(word => searchable.includes(word));
+    });
+
+    $("count").textContent = `Library · ${matches.length} ${matches.length === 1 ? "file" : "files"}`;
+    $("library").replaceChildren();
+    if (!matches.length) {
+      const row = document.createElement("li");
+      row.textContent = words.length ? "No matching documents." : "Add a file or scan a document.";
+      $("library").append(row);
+    }
+
+    for (const doc of matches) {
+      const row = document.createElement("li");
+      const detail = document.createElement("div");
+      const name = document.createElement("strong");
+      const meta = document.createElement("small");
+      const actions = document.createElement("div");
+      name.textContent = doc.name;
+      const textStatus = busy.has(doc.id) ? "Reading text…" :
+        doc.indexed ? (doc.text.trim() ? "Text indexed" : "No text found") : "Text not indexed";
+      meta.textContent = `${Math.max(1, Math.round(doc.file.size / 1024))} KB · ${textStatus}`;
+      detail.append(name, meta);
+      actions.className = "actions";
+      actions.append(button("Download", () => download(doc.file, doc.name)));
+      if (!busy.has(doc.id)) {
+        if (!doc.indexed) actions.append(button("Read text", () => queueIndex(doc)));
+        actions.append(button("Remove", async () => {
+          if (!confirm(`Remove ${doc.name} from this device?`)) return;
+          await transact("readwrite", store => store.delete(doc.id));
+          await refresh();
+        }));
+      }
+      row.append(detail, actions);
+      $("library").append(row);
+    }
+  }
+
+  async function refresh() {
+    documents = await transact("readonly", store => store.getAll());
+    documents.sort((a, b) => b.added - a.added);
+    render();
+  }
+
+  async function recognize(image) {
+    if (!ocrWorker) {
+      const module = await import("https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.esm.min.js");
+      ocrWorker = await module.default.createWorker("eng", 1, {
+        workerPath: "https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/worker.min.js",
+        corePath: "https://cdn.jsdelivr.net/npm/tesseract.js-core@6.0.0",
+        langPath: "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int"
+      });
+    }
+    const result = await ocrWorker.recognize(image);
+    return result.data.text;
+  }
+
+  async function readText(file) {
+    if (file.type === "text/plain") return file.slice(0, maxIndexSize).text();
+    if (file.type.startsWith("image/")) return recognize(file);
+
+    const base = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/";
+    pdfLibrary ||= await import(`${base}build/pdf.min.mjs`);
+    pdfLibrary.GlobalWorkerOptions.workerSrc = `${base}build/pdf.worker.min.mjs`;
+    const task = pdfLibrary.getDocument({
+      data: await file.arrayBuffer(),
+      isEvalSupported: false,
+      cMapUrl: `${base}cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `${base}standard_fonts/`
+    });
+
+    try {
+      const pdf = await task.promise;
+      let text = "";
+      for (let n = 1; n <= pdf.numPages && text.length < maxIndexSize; n++) {
+        const page = await pdf.getPage(n);
+        const content = await page.getTextContent();
+        let pageText = content.items.map(item => item.str || "").join(" ").trim();
+        if (!pageText) {
+          const natural = page.getViewport({ scale: 1 });
+          const scale = Math.min(2.5, 2200 / Math.max(natural.width, natural.height));
+          const viewport = page.getViewport({ scale });
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.ceil(viewport.width);
+          canvas.height = Math.ceil(viewport.height);
+          try {
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+            pageText = await recognize(canvas);
+          } finally {
+            canvas.width = canvas.height = 0;
+          }
+        }
+        text += `${pageText}\n`;
+        page.cleanup();
+      }
+      return text;
+    } finally {
+      await task.destroy();
+    }
+  }
+
+  function queueIndex(doc) {
+    if (busy.has(doc.id)) return;
+    busy.add(doc.id);
+    render();
+    indexing = indexing.then(async () => {
+      try {
+        const text = (await readText(doc.file)).slice(0, maxIndexSize);
+        await transact("readwrite", store => {
+          const request = store.get(doc.id);
+          request.onsuccess = () => {
+            if (request.result) store.put({ ...request.result, text, indexed: true });
+          };
+        });
+      } catch {
+        $("status").textContent = `Saved ${doc.name}. Text extraction failed. You can retry with Read text.`;
+      } finally {
+        busy.delete(doc.id);
+        await refresh();
+      }
+    }).catch(report);
+  }
+
+  async function addFiles(files, scan) {
+    let added = 0;
+    const errors = [];
+    for (const file of files) {
+      const name = scan && file.name.includes(".")
+        ? `Scan ${new Date().toISOString().slice(0, 19).replaceAll(":", "-")}.${file.name.split(".").pop()}`
+        : file.name;
+      const mime = mimeFor(name);
+      if (!mime || !file.size || file.size > maxFileSize) {
+        errors.push(`${name}: choose a PDF, JPG, PNG, WEBP or TXT file up to 25 MB.`);
+        continue;
+      }
+      const doc = {
+        id: crypto.randomUUID(),
+        name,
+        file: file.slice(0, file.size, mime),
+        added: Date.now(),
+        text: "",
+        indexed: false
+      };
+      try {
+        await transact("readwrite", store => store.add(doc));
+        queueIndex(doc);
+        added++;
+      } catch (error) {
+        errors.push(`${name}: ${error.message}`);
+      }
+    }
+    $("status").textContent = [added ? `Saved ${added} ${added === 1 ? "file" : "files"}.` : "", ...errors]
+      .filter(Boolean).join(" ");
+    await refresh();
+    navigator.storage?.persist?.().catch(() => {});
+  }
+
+  async function exportBackup() {
+    const docs = await transact("readonly", store => store.getAll());
+    const entries = docs.map(({ file, ...doc }) => ({ ...doc, size: file.size }));
+    const metadata = new TextEncoder().encode(JSON.stringify({ version: 1, entries }));
+    const prefix = new ArrayBuffer(4);
+    new DataView(prefix).setUint32(0, metadata.byteLength);
+    const backup = new Blob([prefix, metadata, ...docs.map(doc => doc.file)]);
+    download(backup, `paper-vault-${new Date().toISOString().slice(0, 10)}.papervault`);
+    $("status").textContent = `Exported ${docs.length} files. Keep the backup somewhere private.`;
+  }
+
+  async function importBackup(file) {
+    if (file.size < 4) throw new Error("Invalid Paper Vault backup.");
+    const size = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+    if (!size || size > file.size - 4 || size > 32 * 1024 * 1024) {
+      throw new Error("Invalid or oversized backup index.");
+    }
+    const backup = JSON.parse(await file.slice(4, 4 + size).text());
+    if (backup.version !== 1 || !Array.isArray(backup.entries)) {
+      throw new Error("Unsupported Paper Vault backup.");
+    }
+
+    let offset = 4 + size;
+    const docs = backup.entries.map(entry => {
+      const { id, name, size, added, text, indexed } = entry;
+      const mime = typeof name === "string" && mimeFor(name);
+      if (!/^[0-9a-f-]{36}$/.test(id) || !mime || !Number.isSafeInteger(size) ||
+          size < 1 || size > maxFileSize || offset + size > file.size ||
+          !Number.isFinite(added) || typeof text !== "string" || typeof indexed !== "boolean") {
+        throw new Error("The backup contains an invalid document.");
+      }
+      const blob = file.slice(offset, offset + size, mime);
+      offset += size;
+      return { id, name, file: blob, added, text: text.slice(0, maxIndexSize), indexed };
+    });
+    if (offset !== file.size) throw new Error("The backup file size does not match its index.");
+
+    let added = 0;
+    await transact("readwrite", store => {
+      for (const doc of docs) {
+        const lookup = store.get(doc.id);
+        lookup.onsuccess = () => {
+          if (!lookup.result) {
+            store.add(doc);
+            added++;
+          } else if (doc.indexed && !lookup.result.indexed) {
+            store.put({ ...lookup.result, text: doc.text, indexed: true });
+          }
+        };
+      }
+    });
+    await refresh();
+    $("status").textContent = `Imported ${added} new ${added === 1 ? "file" : "files"}.`;
+  }
+
+  $("add").onclick = () => $("files").click();
+  $("scan").onclick = () => $("camera").click();
+  $("search").oninput = render;
+  $("export").onclick = () => exportBackup().catch(report);
+  $("restore").onclick = () => $("backup").click();
+
+  for (const id of ["files", "camera"]) {
+    $(id).onchange = event => {
+      const files = Array.from(event.target.files);
+      event.target.value = "";
+      addFiles(files, id === "camera").catch(report);
+    };
+  }
+  $("backup").onchange = event => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (file) importBackup(file).catch(report);
+  };
+
+  document.addEventListener("dragover", event => {
+    if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+  });
+  document.addEventListener("drop", event => {
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    addFiles(Array.from(event.dataTransfer.files), false).catch(report);
+  });
+
+  refresh().catch(report);
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(report);
+  }
+</script>
+</body>
+</html>
